@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CycleMate — Simple Period Tracker</title>
+<style>
+  :root{--bg:#0f1724;--card:#0b1220;--accent:#f472b6;--muted:#9aa4b2;--glass: rgba(255,255,255,0.03);}
+  html,body{height:100%;margin:0;font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial;}
+  body{background:linear-gradient(180deg,#071021 0%, #07162b 100%);color:#e6eef8;padding:18px;box-sizing:border-box;}
+  .wrap{max-width:960px;margin:0 auto;display:grid;grid-template-columns:1fr 360px;gap:18px;align-items:start;}
+  header{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+  h1{margin:0;font-size:20px;letter-spacing:0.2px}
+  .card{background:var(--card);border-radius:12px;padding:14px;box-shadow:0 6px 20px rgba(2,6,23,0.6);backdrop-filter: blur(6px);}
+  .muted{color:var(--muted);font-size:13px}
+  label{display:block;font-size:13px;margin-top:8px;color:var(--muted)}
+  input[type=date], input[type=number], select, textarea{
+    width:100%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04);
+    background:var(--glass);color:inherit;outline:none;
+  }
+  button{background:linear-gradient(90deg,var(--accent),#f59eaa);border:none;padding:9px 12px;border-radius:10px;color:#071021;font-weight:600;cursor:pointer;margin-top:10px}
+  .small{font-size:13px}
+  .list{max-height:420px;overflow:auto;margin-top:12px}
+  .entry{padding:10px;border-radius:10px;background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);margin-bottom:8px;display:flex;justify-content:space-between;gap:10px}
+  .tag{font-size:12px;padding:6px 8px;border-radius:999px;background:rgba(255,255,255,0.02);color:var(--muted)}
+  .stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .stat{padding:10px;border-radius:8px;background:rgba(255,255,255,0.02);min-width:120px}
+  footer{grid-column:1/-1;margin-top:12px;color:var(--muted);font-size:13px;text-align:center}
+  @media(max-width:880px){.wrap{grid-template-columns:1fr;}.card{padding:12px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>CycleMate</h1>
+      <div class="muted small">Simple period tracker — store locally, predict next cycle</div>
+    </div>
+    <div class="small muted">DIY-friendly • offline</div>
+  </header>
+
+  <!-- Left: main input + entries -->
+  <section class="card">
+    <h3 style="margin:0 0 8px 0">Add period entry</h3>
+    <div class="muted small">Record a start and end date. Add mood/symptom note if you like.</div>
+
+    <label>Start date</label>
+    <input id="startDate" type="date">
+
+    <label>End date</label>
+    <input id="endDate" type="date">
+
+    <label>Symptoms / mood (comma separated short tags)</label>
+    <input id="symptoms" placeholder="e.g. cramps, tired, bloated">
+
+    <button id="saveEntry">Save entry</button>
+
+    <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
+      <button id="requestNotif" style="background:transparent;border:1px solid rgba(255,255,255,0.04);color:var(--muted)">Enable reminders</button>
+      <button id="clearAll" style="background:transparent;border:1px solid rgba(255,255,255,0.04);color:var(--muted)">Clear all data</button>
+    </div>
+
+    <h4 style="margin-top:14px">Entries</h4>
+    <div class="list" id="entriesList"></div>
+  </section>
+
+  <!-- Right: predictions & stats -->
+  <aside class="card">
+    <h3 style="margin:0 0 8px 0">Prediction & stats</h3>
+    <div class="muted small">Algorithm: average cycle length from recorded starts; ovulation = predicted_start - 14d</div>
+
+    <div class="stats" id="statsBox">
+      <!-- populated dynamically -->
+    </div>
+
+    <h4 style="margin-top:12px">Next predictions</h4>
+    <div id="preds" class="muted small"></div>
+
+    <h4 style="margin-top:12px">Quick add (simulate past)</h4>
+    <label>Start date</label>
+    <input id="quickStart" type="date">
+    <label>Duration (days)</label>
+    <input id="quickLen" type="number" min="1" value="5">
+    <button id="quickAdd">Add quick</button>
+  </aside>
+
+  <footer class="muted">For privacy: your data stays in this browser. To get notifications on real schedule, host on HTTPS (or use localhost/127.0.0.1).</footer>
+</div>
+
+<script>
+/*
+  CycleMate: small period tracker
+  Data model in localStorage: entries = [{start:'YYYY-MM-DD', end:'YYYY-MM-DD', symptoms:'', created:ts}]
+  Prediction logic:
+    - Cycle length: difference in days between consecutive starts -> average
+    - Period length: average of (end - start + 1)
+    - Next period start = lastStart + avgCycleLength
+    - Next ovulation ≈ nextStart - 14
+  Note: This is a simple heuristic — not a clinician's tool.
+*/
+
+const STORAGE_KEY = 'cyclemate_entries_v1';
+
+function loadEntries(){
+  try{
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  }catch(e){
+    console.error('load error',e); return [];
+  }
+}
+function saveEntries(list){ localStorage.setItem(STORAGE_KEY, JSON.stringify(list)); renderAll(); }
+
+function isoToDate(iso){ return iso ? new Date(iso+'T00:00:00') : null; }
+function daysBetween(a,b){ // a,b are Date
+  const ms = b - a;
+  return Math.round(ms / (24*3600*1000));
+}
+function formatISO(date){ // date object -> YYYY-MM-DD
+  const y = date.getFullYear();
+  const m = String(date.getMonth()+1).padStart(2,'0');
+  const d = String(date.getDate()).padStart(2,'0');
+  return `${y}-${m}-${d}`;
+}
+function formatNice(iso){
+  if(!iso) return '-';
+  const d = isoToDate(iso);
+  return d.toDateString();
+}
+
+function calcStats(entries){
+  if(entries.length===0) return null;
+  // sort by start ascending
+  const byStart = [...entries].sort((a,b)=> a.start.localeCompare(b.start));
+  const starts = byStart.map(e => e.start);
+  // cycle lengths
+  const cycles = [];
+  for(let i=1;i<starts.length;i++){
+    const a = isoToDate(starts[i-1]), b = isoToDate(starts[i]);
+    cycles.push(daysBetween(a,b));
+  }
+  const avg = arr => arr.length? Math.round(arr.reduce((s,x)=>s+x,0)/arr.length):null;
+  const avgCycle = avg(cycles) || 28; // fallback 28
+  // period lengths:
+  const periods = byStart.map(e=>{
+    const s=isoToDate(e.start), en=isoToDate(e.end||e.start);
+    return daysBetween(s,en)+1;
+  });
+  const avgPeriod = avg(periods) || 5;
+  const lastStart = isoToDate(starts[starts.length-1]);
+  const predictedStart = new Date(lastStart.getTime()); predictedStart.setDate(predictedStart.getDate() + avgCycle);
+  const predictedOvulation = new Date(predictedStart.getTime()); predictedOvulation.setDate(predictedOvulation.getDate() - 14);
+
+  return {
+    avgCycle, avgPeriod, lastStart: formatISO(lastStart),
+    predictedStart: formatISO(predictedStart),
+    predictedOvulation: formatISO(predictedOvulation),
+    entriesCount: entries.length
+  };
+}
+
+function renderAll(){
+  const entries = loadEntries().sort((a,b)=> b.start.localeCompare(a.start)); // newest first
+  const list = document.getElementById('entriesList'); list.innerHTML='';
+  if(entries.length===0){
+    list.innerHTML = '<div class="muted small" style="padding:12px">No entries yet — add your first period.</div>';
+  }else{
+    entries.forEach((e,idx)=>{
+      const div = document.createElement('div'); div.className='entry';
+      div.innerHTML = `
+        <div>
+          <div style="font-weight:600">${formatNice(e.start)} — ${formatNice(e.end)}</div>
+          <div class="muted small">${e.symptoms || ''}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="tag small">${Math.max(1, (function(){ const s=isoToDate(e.start), en=isoToDate(e.end||e.start); return daysBetween(s,en)+1;})()) }d</div>
+          <div style="margin-top:8px"><button data-i="${idx}" class="delBtn" style="background:transparent;border:0;color:var(--muted);cursor:pointer">Delete</button></div>
+        </div>
+      `;
+      list.appendChild(div);
+    });
+    // attach delete handlers (note: idx is relative to sorted array; map back)
+    Array.from(list.querySelectorAll('.delBtn')).forEach(btn=>{
+      btn.onclick = ()=>{
+        const index = parseInt(btn.getAttribute('data-i'),10);
+        // find the entry in stored array equal to that start+end (since we sorted copy)
+        const sortedDesc = entries;
+        const e = sortedDesc[index];
+        let stored = loadEntries();
+        stored = stored.filter(s => !(s.start === e.start && s.end === e.end && s.created === e.created));
+        saveEntries(stored);
+      };
+    });
+  }
+
+  // stats
+  const statsBox = document.getElementById('statsBox'); statsBox.innerHTML='';
+  const statData = calcStats(loadEntries());
+  if(statData){
+    const makeStat = (title,val) => {
+      const d = document.createElement('div'); d.className='stat';
+      d.innerHTML = `<div class="muted small">${title}</div><div style="font-weight:700;margin-top:6px">${val}</div>`;
+      return d;
+    };
+    statsBox.appendChild(makeStat('Recorded cycles', statData.entriesCount));
+    statsBox.appendChild(makeStat('Avg cycle (days)', statData.avgCycle + ' days'));
+    statsBox.appendChild(makeStat('Avg period (days)', statData.avgPeriod + ' days'));
+    statsBox.appendChild(makeStat('Last start', formatNice(statData.lastStart)));
+  }else{
+    statsBox.innerHTML = '<div class="muted small">Add at least one entry to get predictions.</div>';
+  }
+
+  const preds = document.getElementById('preds');
+  if(statData){
+    preds.innerHTML = `
+      <div style="margin-top:8px"><strong>Next period start:</strong> ${formatNice(statData.predictedStart)}</div>
+      <div style="margin-top:6px"><strong>Predicted ovulation:</strong> ${formatNice(statData.predictedOvulation)}</div>
+      <div style="margin-top:6px" class="muted small">(Ovulation approximated as 14 days before period)</div>
+    `;
+  }else preds.innerHTML = '<div class="muted small">Predictions will appear here after entries are added.</div>';
+}
+
+document.getElementById('saveEntry').addEventListener('click', ()=>{
+  const s = document.getElementById('startDate').value;
+  const e = document.getElementById('endDate').value || s;
+  const sym = document.getElementById('symptoms').value.trim();
+  if(!s){ alert('Pick a start date.'); return; }
+  if(isoToDate(e) < isoToDate(s)){ alert('End date cannot be before start date.'); return; }
+  const entries = loadEntries();
+  entries.push({start:s, end:e, symptoms:sym, created:Date.now()});
+  saveEntries(entries);
+  document.getElementById('startDate').value=''; document.getElementById('endDate').value=''; document.getElementById('symptoms').value='';
+  // maybe schedule a reminder near predictedStart if notifications allowed
+  scheduleNextReminder();
+});
+
+document.getElementById('quickAdd').addEventListener('click', ()=>{
+  const s = document.getElementById('quickStart').value;
+  const len = parseInt(document.getElementById('quickLen').value||5,10) || 5;
+  if(!s){ alert('Pick a date'); return; }
+  const start = s;
+  // compute end
+  const sd = isoToDate(start); sd.setDate(sd.getDate() + len - 1);
+  const end = formatISO(sd);
+  const entries = loadEntries();
+  entries.push({start, end, symptoms:'', created:Date.now()});
+  saveEntries(entries);
+  document.getElementById('quickStart').value=''; document.getElementById('quickLen').value='5';
+});
+
+document.getElementById('clearAll').addEventListener('click', ()=>{
+  if(confirm('Clear all saved data?')){ localStorage.removeItem(STORAGE_KEY); renderAll(); }
+});
+
+// Notifications & reminders
+async function askNotificationPermission(){
+  if(!('Notification' in window)) { alert('This browser does not support notifications.'); return false; }
+  const perm = await Notification.requestPermission();
+  return perm === 'granted';
+}
+
+document.getElementById('requestNotif').addEventListener('click', async ()=>{
+  const ok = await askNotificationPermission();
+  if(ok) alert('Notifications enabled. Reminders will run when this page is open (or when hosted with Service Worker on HTTPS).');
+  else alert('Notifications not granted. You can enable in browser settings.');
+  scheduleNextReminder();
+});
+
+// Basic in-page reminder scheduler (only when page is open). For real background reminders, host over HTTPS and implement a Service Worker + Push.
+let nextReminderTimer = null;
+function scheduleNextReminder(){
+  // clear old
+  if(nextReminderTimer) { clearTimeout(nextReminderTimer); nextReminderTimer = null; }
+  const stat = calcStats(loadEntries());
+  if(!stat) return;
+  // schedule notification 1 day before predicted start at 09:00 local
+  const remindDate = isoToDate(stat.predictedStart);
+  remindDate.setDate(remindDate.getDate() - 1);
+  remindDate.setHours(9,0,0,0);
+  const now = new Date();
+  const delay = remindDate - now;
+  if(delay <= 0) return; // already passed
+  if(Notification.permission !== 'granted') return;
+  nextReminderTimer = setTimeout(()=>{
+    new Notification('CycleMate reminder', { body: `Period likely starting on ${formatNice(stat.predictedStart)} — take care!`});
+  }, delay);
+}
+
+// initial render
+renderAll();
+scheduleNextReminder();
+
+// On load, re-schedule if permission present and predictions exist
+window.addEventListener('focus', ()=> scheduleNextReminder());
+</script>
